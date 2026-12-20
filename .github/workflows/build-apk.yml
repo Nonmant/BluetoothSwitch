@@ -1,0 +1,90 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - &java
+        name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - &android
+        name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0"
+
+      - name: Build and verify the APK
+        run: |
+          set -euo pipefail
+          ./build.sh
+          apk=out/BluetoothSwitch-unsigned.apk
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/zipalign" -c 4 "$apk"
+          "$tools/aapt2" dump badging "$apk" > out/badging.txt
+          grep -F "package: name='local.anbolt.bluetooth'" out/badging.txt
+          grep -F "launchable-activity: name='local.anbolt.bluetooth.Setup'" out/badging.txt
+          unzip -t "$apk"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BluetoothSwitch-unsigned
+          path: out/BluetoothSwitch-unsigned.apk
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.RELEASE_SIGNING_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - *java
+      - *android
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: BluetoothSwitch-unsigned
+          path: unsigned
+
+      - name: Sign and verify the release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset ANDROID_KEYSTORE_BASE64
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          apk=BluetoothSwitch.apk
+          "$signer" sign --ks "$keystore" --ks-key-alias tile \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --out "$apk" unsigned/BluetoothSwitch-unsigned.apk
+          digest=$("$signer" verify --print-certs-pem "$apk" | openssl x509 -outform DER | sha256sum)
+          test "${digest%% *}" = '2438c5d7baa173730aae16c0885e3f5a1e96434d17771d9d8393c4a9f0c615a8'
+          sha256sum "$apk"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BluetoothSwitch-release
+          path: BluetoothSwitch.apk
+          if-no-files-found: error
